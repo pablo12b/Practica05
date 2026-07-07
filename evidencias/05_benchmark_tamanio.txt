@@ -1,0 +1,42 @@
+Benchmark: 6 estaciones, 5 ciclos, intensidad=800000
+Midiendo secuencial (Ts)...
+  Ts = 5.7572 s  (180 mediciones)
+
+Midiendo MPI con 6 proceso(s)...
+  Tp = 0.9182 s | S = 6.270 | E = 1.045
+
+====================================================================
+Procesos |    Ts (s) |    Tp (s) |  Speedup | Eficiencia | Mediciones
+--------------------------------------------------------------------
+       6 |    5.7572 |    0.9182 |    6.270 |      1.045 |        180
+====================================================================
+
+Resultados guardados en resultados_tam_6est.csv
+Benchmark: 12 estaciones, 5 ciclos, intensidad=800000
+Midiendo secuencial (Ts)...
+  Ts = 8.6732 s  (360 mediciones)
+
+Midiendo MPI con 6 proceso(s)...
+  Tp = 1.8004 s | S = 4.817 | E = 0.803
+
+====================================================================
+Procesos |    Ts (s) |    Tp (s) |  Speedup | Eficiencia | Mediciones
+--------------------------------------------------------------------
+       6 |    8.6732 |    1.8004 |    4.817 |      0.803 |        360
+====================================================================
+
+Resultados guardados en resultados_tam_12est.csv
+Benchmark: 24 estaciones, 5 ciclos, intensidad=800000
+Midiendo secuencial (Ts)...
+  Ts = 17.3754 s  (720 mediciones)
+
+Midiendo MPI con 6 proceso(s)...
+  Tp = 3.3472 s | S = 5.191 | E = 0.865
+
+====================================================================
+Procesos |    Ts (s) |    Tp (s) |  Speedup | Eficiencia | Mediciones
+--------------------------------------------------------------------
+       6 |   17.3754 |    3.3472 |    5.191 |      0.865 |        720
+====================================================================
+
+Resultados guardados en resultados_tam_24est.csv

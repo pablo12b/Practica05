@@ -1,0 +1,23 @@
+Benchmark: 12 estaciones, 5 ciclos, intensidad=800000
+Midiendo secuencial (Ts)...
+  Ts = 8.8575 s  (360 mediciones)
+
+Midiendo MPI con 1 proceso(s)...
+  Tp = 8.8926 s | S = 0.996 | E = 0.996
+Midiendo MPI con 2 proceso(s)...
+  Tp = 4.4445 s | S = 1.993 | E = 0.996
+Midiendo MPI con 4 proceso(s)...
+  Tp = 2.2641 s | S = 3.912 | E = 0.978
+Midiendo MPI con 6 proceso(s)...
+  Tp = 1.6926 s | S = 5.233 | E = 0.872
+
+====================================================================
+Procesos |    Ts (s) |    Tp (s) |  Speedup | Eficiencia | Mediciones
+--------------------------------------------------------------------
+       1 |    8.8575 |    8.8926 |    0.996 |      0.996 |        360
+       2 |    8.8575 |    4.4445 |    1.993 |      0.996 |        360
+       4 |    8.8575 |    2.2641 |    3.912 |      0.978 |        360
+       6 |    8.8575 |    1.6926 |    5.233 |      0.872 |        360
+====================================================================
+
+Resultados guardados en resultados_procesos.csv

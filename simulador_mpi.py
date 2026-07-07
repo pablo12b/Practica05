@@ -1,159 +1,135 @@
+"""
+Versión PARALELA (MPI / SPMD) del sistema de monitoreo ambiental.
+
+Modelo de ejecución
+    El mismo programa lo ejecutan `size` procesos. El rank 0 es el COORDINADOR;
+    los demás son TRABAJADORES.
+
+Distribución del trabajo
+    Las estaciones se reparten entre los procesos con `scatter` (colectiva).
+    Cada proceso genera y procesa SOLO sus estaciones -> el trabajo se divide,
+    no se duplica (requisito de la práctica).
+
+Comunicación utilizada
+    - Colectiva `scatter`  : el coordinador reparte las estaciones.
+    - Punto a punto `send/recv` : cada trabajador envía sus alertas al coordinador.
+    - Colectiva `reduce`   : se suma el total de mediciones de todos los procesos.
+    - Colectiva `gather`   : se recolecta a qué host fue cada rank (evidencia clúster).
+
+Uso:
+    mpiexec -n 4 python simulador_mpi.py --estaciones 12 --ciclos 5
+    mpiexec -n 4 -hostfile cluster/hosts.txt python simulador_mpi.py ...
+"""
 import time
-import random
 import math
-from datetime import datetime
-from dataclasses import dataclass
-from typing import List, Dict
+import argparse
+
 from mpi4py import MPI
 
-# =============================================================================
-# CLASES DE DATOS Y LÓGICA (Idénticas a la versión secuencial)
-# =============================================================================
-@dataclass
-class Medicion:
-    estacion_id: str
-    zona: str
-    variable: str
-    valor: float
-    ciclo: int
-    proceso_origen: int
-    timestamp: str
-
-@dataclass
-class AlertaAmbiental:
-    estacion_id: str
-    variable: str
-    valor: float
-    mensaje: str
-    ciclo: int
-
-class EstacionAmbiental:
-    def __init__(self, id_estacion: str, zona: str):
-        self.id_estacion = id_estacion
-        self.zona = zona
-        self.variables = ["Temperatura", "Humedad", "Ruido", "CO2", "PM2.5", "PM10"]
-
-    def generar_mediciones(self, ciclo: int, rank_origen: int) -> List[Medicion]:
-        mediciones = []
-        ahora = datetime.now().strftime("%H:%M:%S")
-        for var in self.variables:
-            if var == "Temperatura": valor = random.uniform(10.0, 38.0)
-            elif var == "Humedad": valor = random.uniform(30.0, 95.0)
-            elif var == "Ruido": valor = random.uniform(40.0, 110.0)
-            elif var == "CO2": valor = random.uniform(350.0, 1500.0)
-            elif var == "PM2.5": valor = random.uniform(5.0, 70.0)
-            else: valor = random.uniform(10.0, 100.0)
-            mediciones.append(Medicion(self.id_estacion, self.zona, var, valor, ciclo, rank_origen, ahora))
-        return mediciones
-
-class AnalizadorDatos:
-    def __init__(self):
-        self.umbrales = {"Temperatura": 33.0, "Ruido": 90.0, "CO2": 1000.0, "PM2.5": 50.0, "PM10": 75.0}
-
-    def _carga_computacional_pesada(self):
-        res = 0.0
-        for i in range(1, 800000):
-            res += math.sqrt(i)
-        return res
-
-    def procesar_mediciones(self, mediciones: List[Medicion]) -> tuple[Dict, List[AlertaAmbiental]]:
-        alertas = []
-        for med in mediciones:
-            self._carga_computacional_pesada()
-            umbral = self.umbrales.get(med.variable)
-            if umbral and med.valor > umbral:
-                alertas.append(AlertaAmbiental(med.estacion_id, med.variable, med.valor, f"Crítico: {med.variable}", med.ciclo))
-        
-        return {"total_mediciones": len(mediciones)}, alertas
+from modelo import (AnalizadorDatos, crear_estaciones,
+                    combinar_estadisticas, formatear_estadisticas)
 
 
-# =============================================================================
-# LÓGICA PARALELA CON MPI (SPMD)
-# =============================================================================
-def ejecutar_simulacion_mpi(ciclos: int, num_estaciones: int):
-    # 1. Inicialización de MPI
+def repartir_estaciones(estaciones, size):
+    """Divide la lista de estaciones en `size` bloques ~equitativos."""
+    chunk = math.ceil(len(estaciones) / size) if size else 0
+    bloques = [estaciones[i:i + chunk] for i in range(0, len(estaciones), chunk)] if chunk else []
+    while len(bloques) < size:      # más procesos que estaciones -> bloques vacíos
+        bloques.append([])
+    return bloques[:size]
+
+
+def ejecutar_simulacion_mpi(ciclos, num_estaciones, intensidad):
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     size = comm.Get_size()
+    host = MPI.Get_processor_name()
 
-    # Variables locales para cada proceso
-    analizador = AnalizadorDatos()
-    total_mediciones_locales = 0
+    analizador = AnalizadorDatos(intensidad=intensidad)
+    total_mediciones_local = 0
+    # ESTADÍSTICAS LOCALES: cada proceso acumula solo las de SUS estaciones.
+    stats_local = {"total_mediciones": 0, "total_alertas": 0, "por_variable": {}}
+
+    # --- COORDINADOR prepara y reparte el trabajo ---
+    if rank == 0:
+        inicio = time.perf_counter()
+        print(f"--- Simulación MPI: {size} procesos | "
+              f"{num_estaciones} estaciones | {ciclos} ciclos ---")
+        bloques = repartir_estaciones(crear_estaciones(num_estaciones), size)
+    else:
+        bloques = None
+
+    # COLECTIVA: repartir estaciones a cada rank
+    estaciones_asignadas = comm.scatter(bloques, root=0)
+
     alertas_globales = [] if rank == 0 else None
 
-    # 2. PROCESO PRINCIPAL (COORDINADOR - Rank 0) prepara los datos
-    if rank == 0:
-        print(f"--- Iniciando Simulación MPI con {size} procesos ---")
-        inicio_tiempo = time.perf_counter()
-        
-        zonas = ["Norte", "Sur", "Centro", "Este", "Oeste", "Industrial"]
-        todas_estaciones = [EstacionAmbiental(f"EST-{i+1:02d}", zonas[i % len(zonas)]) for i in range(num_estaciones)]
-        
-        # Dividir las estaciones en sublistas equitativas para cada proceso
-        chunk_size = math.ceil(len(todas_estaciones) / size)
-        chunks = [todas_estaciones[i:i + chunk_size] for i in range(0, len(todas_estaciones), chunk_size)]
-        
-        # Rellenar con listas vacías si hay más procesos que estaciones
-        while len(chunks) < size:
-            chunks.append([])
-    else:
-        chunks = None
-
-    # 3. COMUNICACIÓN COLECTIVA: Repartir trabajo
-    # El Rank 0 envía una sublista de estaciones a cada Rank (incluyéndose a sí mismo)
-    estaciones_asignadas = comm.scatter(chunks, root=0)
-
-    # 4. CICLO DE SIMULACIÓN DISTRIBUIDA
+    # --- Bucle de simulación distribuida ---
     for ciclo in range(1, ciclos + 1):
         if rank == 0:
             print(f"Procesando Ciclo {ciclo}...")
 
-        # A. Trabajadores (y Coordinador) generan y procesan sus datos localmente
         mediciones_ciclo = []
         for est in estaciones_asignadas:
             mediciones_ciclo.extend(est.generar_mediciones(ciclo, rank_origen=rank))
 
-        # ¡Aquí ocurre el paralelismo! La carga de CPU se divide entre las PCs
         stats, alertas_ciclo = analizador.procesar_mediciones(mediciones_ciclo)
-        total_mediciones_locales += stats["total_mediciones"]
+        total_mediciones_local += stats["total_mediciones"]
+        combinar_estadisticas(stats_local, stats)
 
-        # 5. COMUNICACIÓN PUNTO A PUNTO: Enviar Alertas al Coordinador
+        # PUNTO A PUNTO: trabajadores envían alertas al coordinador
         if rank != 0:
-            # Los trabajadores envían sus alertas al Rank 0
             comm.send(alertas_ciclo, dest=0, tag=ciclo)
         else:
-            # El coordinador consolida sus propias alertas
-            alertas_consolidadas = list(alertas_ciclo)
-            # El coordinador recibe las alertas de los demás procesos
-            for i in range(1, size):
-                alertas_recibidas = comm.recv(source=i, tag=ciclo)
-                alertas_consolidadas.extend(alertas_recibidas)
-            
-            alertas_globales.extend(alertas_consolidadas)
+            alertas_globales.extend(alertas_ciclo)
+            for origen in range(1, size):
+                alertas_globales.extend(comm.recv(source=origen, tag=ciclo))
 
-    # 6. COMUNICACIÓN COLECTIVA: Consolidar estadísticas
-    # Sumar el total de mediciones de todos los procesos en el Rank 0
-    total_mediciones_red = comm.reduce(total_mediciones_locales, op=MPI.SUM, root=0)
+    # COLECTIVA: consolidar total de mediciones en el coordinador
+    total_mediciones_red = comm.reduce(total_mediciones_local, op=MPI.SUM, root=0)
+    # COLECTIVA: recolectar host y ESTADÍSTICAS LOCALES de cada rank; el
+    # coordinador las combina en las ESTADÍSTICAS GLOBALES del clúster.
+    recolectado = comm.gather((rank, host, stats_local), root=0)
 
-    # 7. RESULTADOS FINALES (Solo el Coordinador imprime)
     if rank == 0:
-        fin_tiempo = time.perf_counter()
-        tiempo_total = fin_tiempo - inicio_tiempo
-        
-        print("\n" + "="*45)
+        stats_globales = {"total_mediciones": 0, "total_alertas": 0, "por_variable": {}}
+        for _, _, s in recolectado:
+            combinar_estadisticas(stats_globales, s)
+        tiempo_total = time.perf_counter() - inicio
+        print("\n" + "=" * 50)
         print(" RESULTADOS MPI (PARALELOS)")
-        print("="*45)
-        print(f"Nodos/Procesos      : {size}")
+        print("=" * 50)
+        print(f"Procesos            : {size}")
         print(f"Tiempo Total (Tp)   : {tiempo_total:.4f} segundos")
         print(f"Mediciones Totales  : {total_mediciones_red}")
         print(f"Alertas Generadas   : {len(alertas_globales)}")
-        print("="*45)
-        
+        print("-" * 50)
+        print(" Distribución del trabajo por proceso (stats locales):")
+        for r, h, s in sorted(recolectado):
+            print(f"   rank {r:2d} @ {h:<20} -> {s['total_mediciones']} mediciones, "
+                  f"{s['total_alertas']} alertas")
+        print("-" * 50)
+        print(" Estadísticas globales por variable (consolidadas):")
+        print(formatear_estadisticas(stats_globales))
+        print("=" * 50)
         if alertas_globales:
             print("\nÚltimas 3 alertas consolidadas en el clúster:")
-            for alerta in alertas_globales[-3:]:
-                print(f" [!] {alerta.estacion_id} - {alerta.variable}: {alerta.mensaje} (Ciclo {alerta.ciclo})")
+            for a in alertas_globales[-3:]:
+                print(f" [!] {a.estacion_id} ({a.zona}) - {a.mensaje} "
+                      f"[ciclo {a.ciclo}, rank {a.proceso_origen}]")
+
+        print(f"RESULT modo=mpi procesos={size} tiempo={tiempo_total:.6f} "
+              f"mediciones={total_mediciones_red} alertas={len(alertas_globales)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Simulación ambiental MPI (SPMD)")
+    ap.add_argument("--estaciones", type=int, default=12)
+    ap.add_argument("--ciclos", type=int, default=5)
+    ap.add_argument("--intensidad", type=int, default=800_000)
+    args = ap.parse_args()
+    ejecutar_simulacion_mpi(args.ciclos, args.estaciones, args.intensidad)
+
 
 if __name__ == "__main__":
-    # Prueba base: 12 estaciones, 5 ciclos (Mismos parámetros que secuencial)
-    ejecutar_simulacion_mpi(ciclos=5, num_estaciones=12)
+    main()

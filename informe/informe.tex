@@ -1,0 +1,340 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-tabla,es-noshorthands]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{gray!8},
+  frame=single, framerule=0pt,
+  breaklines=true,
+  showstringspaces=false,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}\itshape,
+  language=Python
+}
+
+\title{\textbf{Práctica 05 — Sistema de Monitoreo Ambiental Urbano\\con MPI sobre un Clúster de Computadoras}}
+\author{}
+\date{Julio de 2026}
+
+\begin{document}
+\maketitle
+
+\section{Introducción y objetivos}
+
+Esta práctica aplica el modelo de programación paralela basado en \emph{paso de
+mensajes} (MPI) a un sistema de monitoreo ambiental urbano. El sistema simula
+estaciones distribuidas en zonas de una ciudad que generan mediciones de
+temperatura, humedad, ruido, CO$_2$, PM2.5 y PM10 durante varios ciclos; las
+mediciones se procesan para producir estadísticas locales y globales y alertas
+por superación de umbrales.
+
+Se desarrollaron dos versiones funcionalmente equivalentes: una
+\textbf{secuencial} (referencia de rendimiento, $T_s$) y una \textbf{paralela
+con \texttt{mpi4py}} bajo el modelo SPMD, ejecutada sobre un clúster de tres
+máquinas virtuales conectadas en red. Se evaluó el aceleramiento
+($S = T_s/T_p$) y la eficiencia ($E = S/p$) variando el número de procesos y el
+tamaño del problema.
+
+\section{Diseño de la solución (POO)}
+
+El modelo de dominio está en \texttt{modelo.py} y es \textbf{compartido por
+ambas versiones}, lo que garantiza que la comparación de rendimiento sea justa
+(misma lógica de negocio, mismo costo por medición):
+
+\begin{itemize}
+  \item \texttt{Medicion} (\emph{dataclass}): estación, zona, variable, valor,
+        ciclo, \textbf{proceso MPI de origen} y marca de tiempo. Cumple los
+        campos mínimos exigidos.
+  \item \texttt{AlertaAmbiental} (\emph{dataclass}): evento generado cuando una
+        medición supera el umbral de su variable.
+  \item \texttt{EstacionAmbiental}: fuente de datos de una zona; genera las
+        mediciones de todas las variables en cada ciclo.
+  \item \texttt{AnalizadorDatos}: procesa mediciones aplicando una carga de CPU
+        que simula un análisis costoso (p.\,ej.\ un modelo de dispersión de
+        contaminantes), acumula estadísticas por variable ($n$, suma, mín, máx)
+        y detecta alertas. Sin esta carga real de CPU, el costo de comunicación
+        dominaría y paralelizar no tendría sentido.
+  \item \texttt{ControladorSecuencial} (solo versión secuencial): orquesta el
+        ciclo completo en un único proceso. En la versión MPI el rol de
+        controlador lo asume el \textbf{coordinador (rank 0)}.
+\end{itemize}
+
+Las funciones \texttt{combinar\_estadisticas()} y
+\texttt{formatear\_estadisticas()} permiten fusionar estadísticas parciales:
+localmente entre ciclos y, en MPI, entre procesos (locales $\rightarrow$
+globales).
+
+\section{Estrategia de paralelización}
+
+\subsection{Distribución del trabajo}
+
+La unidad de trabajo es la \textbf{estación ambiental}. El coordinador (rank~0)
+crea las $N$ estaciones y las reparte en bloques aproximadamente equitativos
+entre los $p$ procesos mediante \texttt{scatter}. Cada proceso genera y procesa
+\emph{únicamente} sus estaciones en cada ciclo: el trabajo se divide, no se
+duplica. Con 12 estaciones y 6 procesos, cada rank procesa 2 estaciones
+(60 mediciones en 5 ciclos), como se aprecia en la evidencia de ejecución.
+
+Se eligió distribuir estaciones (y no ciclos) porque los ciclos son secuenciales
+en el tiempo (un ciclo representa un instante de muestreo), mientras que las
+estaciones son independientes entre sí dentro de un ciclo: es el paralelismo
+natural del problema y mantiene balanceada la carga, pues todas las estaciones
+generan el mismo número de mediciones.
+
+\subsection{Roles de los procesos}
+
+\begin{itemize}
+  \item \textbf{Coordinador (rank 0):} crea y reparte las estaciones, procesa su
+        propio bloque (también trabaja), recibe las alertas de los trabajadores
+        en cada ciclo y consolida los resultados globales.
+  \item \textbf{Trabajadores (rank $>$ 0):} reciben su bloque de estaciones,
+        generan y procesan sus mediciones localmente (memoria distribuida: cada
+        proceso solo conoce sus datos) y envían sus alertas al coordinador.
+\end{itemize}
+
+\section{Comunicación MPI utilizada}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operación} & \textbf{Tipo} & \textbf{Uso y justificación} \\
+\midrule
+\texttt{scatter} & Colectiva & El coordinador reparte los bloques de estaciones:
+un dato distinto para cada proceso en una sola operación. \\
+\texttt{send}/\texttt{recv} & Punto a punto & Cada trabajador envía sus alertas
+del ciclo al coordinador (\texttt{tag} = número de ciclo). Es tráfico de tamaño
+variable y dirigido a un único destino, el caso natural de P2P. \\
+\texttt{reduce} (\texttt{SUM}) & Colectiva & Suma del total de mediciones de
+todos los procesos en el coordinador: una reducción aritmética es exactamente
+lo que ofrece \texttt{reduce}. \\
+\texttt{gather} & Colectiva & Recolección de las estadísticas locales de cada
+rank (y el \emph{hostname} donde corrió, evidencia de clúster); el coordinador
+las combina en las estadísticas globales. \\
+\bottomrule
+\end{tabular}
+\caption{Operaciones MPI empleadas.}
+\end{table}
+
+Fragmento representativo (\texttt{simulador\_mpi.py}):
+
+\begin{lstlisting}
+estaciones_asignadas = comm.scatter(bloques, root=0)   # colectiva
+...
+if rank != 0:
+    comm.send(alertas_ciclo, dest=0, tag=ciclo)        # punto a punto
+else:
+    for origen in range(1, size):
+        alertas_globales.extend(comm.recv(source=origen, tag=ciclo))
+...
+total = comm.reduce(total_local, op=MPI.SUM, root=0)   # colectiva
+recolectado = comm.gather((rank, host, stats_local), root=0)
+\end{lstlisting}
+
+\section{Configuración del clúster}
+
+El clúster está formado por \textbf{tres máquinas virtuales} (libvirt/KVM)
+conectadas en la red virtual \texttt{192.168.122.0/24}:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lllll}
+\toprule
+\textbf{Nodo} & \textbf{IP} & \textbf{vCPU} & \textbf{SO} & \textbf{Rol} \\
+\midrule
+nodo1 & 192.168.122.22  & 2 & Ubuntu 24.04.4 LTS & lanzador + cómputo \\
+nodo2 & 192.168.122.165 & 2 & Ubuntu 24.04.4 LTS & cómputo \\
+nodo3 & 192.168.122.177 & 2 & Ubuntu 24.04.4 LTS & cómputo \\
+\bottomrule
+\end{tabular}
+\caption{Nodos del clúster (6 slots MPI en total).}
+\end{table}
+
+Software en todos los nodos: Open MPI 4.1.6, Python 3.12.3, mpi4py 3.1.5,
+usuario \texttt{mpi} con SSH sin contraseña entre nodos (llave compartida). El
+aprovisionamiento completo está automatizado en \texttt{cluster/vms.sh}
+(creación de VMs con \emph{cloud-init}, instalación de MPI, llaves SSH y
+sincronización del código con \texttt{rsync}).
+
+Archivo de configuración de nodos (\texttt{hosts.vms.txt}):
+
+\begin{lstlisting}[language=]
+192.168.122.22 slots=2
+192.168.122.165 slots=2
+192.168.122.177 slots=2
+\end{lstlisting}
+
+Comando de ejecución en el clúster (desde nodo1):
+
+\begin{lstlisting}[language=bash]
+mpirun -np 6 --hostfile hosts.vms.txt \
+       python3 simulador_mpi.py --estaciones 12 --ciclos 5
+\end{lstlisting}
+
+La salida confirma la ejecución distribuida (2 ranks por nodo):
+
+\begin{lstlisting}[language=]
+ Distribucion del trabajo por proceso (stats locales):
+   rank  0 @ nodo1  -> 60 mediciones, 12 alertas
+   rank  1 @ nodo1  -> 60 mediciones, 11 alertas
+   rank  2 @ nodo2  -> 60 mediciones, 11 alertas
+   rank  3 @ nodo2  -> 60 mediciones, 16 alertas
+   rank  4 @ nodo3  -> 60 mediciones, 17 alertas
+   rank  5 @ nodo3  -> 60 mediciones, 16 alertas
+\end{lstlisting}
+
+\section{Pruebas y resultados experimentales}
+
+\subsection{Variación del número de procesos}
+
+Caso base: 12 estaciones $\times$ 6 variables $\times$ 5 ciclos = 360
+mediciones. Se eligió este tamaño porque produce un tiempo secuencial
+($\approx$9~s) suficientemente grande para que la medición sea estable frente
+al costo de arranque de MPI, y porque 12 estaciones se reparten exactamente
+entre 1, 2, 4 y 6 procesos (carga balanceada).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{rrrrrr}
+\toprule
+\textbf{Procesos} & $T_s$ (s) & $T_p$ (s) & \textbf{Speedup} $S$ & \textbf{Eficiencia} $E$ & \textbf{Mediciones} \\
+\midrule
+1 & 8.857 & 8.893 & 0.996 & 0.996 & 360 \\
+2 & 8.857 & 4.445 & 1.993 & 0.996 & 360 \\
+4 & 8.857 & 2.264 & 3.912 & 0.978 & 360 \\
+6 & 8.857 & 1.693 & 5.233 & 0.872 & 360 \\
+\bottomrule
+\end{tabular}
+\caption{Rendimiento vs.\ número de procesos (12 estaciones, 5 ciclos).}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1.4cm,y=0.8cm]
+  % ejes
+  \draw[->] (0,0) -- (6.6,0) node[below] {procesos};
+  \draw[->] (0,0) -- (0,6.6) node[left] {$S$};
+  \foreach \x in {1,2,4,6} \draw (\x,0.08) -- (\x,-0.08) node[below] {\x};
+  \foreach \y in {1,2,3,4,5,6} \draw (0.06,\y) -- (-0.06,\y) node[left] {\y};
+  % speedup ideal
+  \draw[dashed,gray] (0,0) -- (6.3,6.3) node[right,font=\small] {ideal};
+  % speedup medido
+  \draw[thick,blue!60!black]
+    (1,0.996) -- (2,1.993) -- (4,3.912) -- (6,5.233);
+  \foreach \p/\s in {1/0.996, 2/1.993, 4/3.912, 6/5.233}
+    \fill[blue!60!black] (\p,\s) circle (2.2pt);
+\end{tikzpicture}
+\caption{Aceleramiento medido frente al ideal.}
+\end{figure}
+
+\subsection{Variación del tamaño del problema}
+
+Con 6 procesos fijos se varió el número de estaciones (5 ciclos):
+
+\begin{table}[h]
+\centering
+\begin{tabular}{rrrrrr}
+\toprule
+\textbf{Estaciones} & \textbf{Mediciones} & $T_s$ (s) & $T_p$ (s) & $S$ & $E$ \\
+\midrule
+6  & 180 & 5.757  & 0.918 & 6.270 & 1.045 \\
+12 & 360 & 8.673  & 1.800 & 4.817 & 0.803 \\
+24 & 720 & 17.375 & 3.347 & 5.191 & 0.865 \\
+\bottomrule
+\end{tabular}
+\caption{Rendimiento vs.\ tamaño del problema (6 procesos, 5 ciclos).}
+\end{table}
+
+\section{Análisis de resultados}
+
+\begin{itemize}
+  \item \textbf{Escalabilidad casi lineal hasta 4 procesos} ($E \geq 0.98$): la
+        carga de CPU por medición domina ampliamente sobre la comunicación, y
+        el reparto por estaciones mantiene a todos los procesos ocupados el
+        mismo tiempo.
+  \item \textbf{Con 1 proceso MPI, $S \approx 1$}: la versión paralela con un
+        solo proceso equivale a la secuencial; el overhead de MPI (inicialización,
+        \texttt{scatter} de una lista trivial) es despreciable ($<$1\%).
+  \item \textbf{Caída de eficiencia con 6 procesos} ($E = 0.87$): dos causas se
+        combinan. Primero, aumenta el tráfico: 5 mensajes P2P por ciclo hacia el
+        coordinador más las colectivas finales, ahora atravesando la red virtual
+        entre tres nodos. Segundo, los 6 vCPU de las VMs comparten los núcleos
+        físicos del anfitrión, de modo que a mayor ocupación aparece competencia
+        por CPU. Aun así, $S = 5.2$ con 6 procesos es un resultado sólido.
+  \item \textbf{Efecto del tamaño del problema}: al crecer de 360 a 720
+        mediciones la eficiencia con 6 procesos \emph{mejora} (0.80
+        $\rightarrow$ 0.87), porque el costo fijo (arranque de MPI, reparto,
+        sincronización) se amortiza sobre más cómputo --- comportamiento
+        consistente con la ley de Amdahl/Gustafson. El valor superlineal del
+        caso de 6 estaciones ($S = 6.27 > p$) no debe sobreinterpretarse: son
+        ejecuciones únicas (no promediadas) sobre VMs, y en problemas pequeños
+        la varianza de medición y los efectos de caché pueden producir
+        $S > p$ aparentes.
+  \item \textbf{Sincronización}: el coordinador recibe las alertas de cada
+        ciclo con \texttt{recv} bloqueante en orden de rank; esto serializa la
+        recepción, pero al ser mensajes pequeños su impacto es mínimo frente al
+        cómputo. Las estadísticas se consolidan una sola vez al final
+        (\texttt{gather} + \texttt{reduce}), minimizando la comunicación.
+\end{itemize}
+
+\section{Problemas reales encontrados durante la configuración}
+
+Se documentan los problemas reales del despliegue y su solución:
+
+\begin{enumerate}
+  \item \textbf{Conflicto de runtimes MPI (error \texttt{PMIx})}: el paquete
+        \texttt{mpi4py} instalado desde \texttt{pip} incluye MPICH embebido,
+        que aborta al ser lanzado por el \texttt{mpiexec} de Open MPI
+        (\emph{``Runtime environment uses unsupported PMI version PMIx''}). Se
+        resolvió usando un único runtime consistente en todos los nodos
+        (Open MPI del repositorio de Ubuntu con \texttt{python3-mpi4py}); en la
+        máquina de desarrollo se recompiló \texttt{mpi4py} desde fuente contra
+        el Open MPI del sistema.
+  \item \textbf{Lanzador detrás de NAT}: inicialmente se intentó formar el
+        clúster con 3 VPS públicos lanzando desde la PC local. MPI requiere que
+        los nodos abran conexiones TCP \emph{de vuelta} hacia el lanzador; al
+        estar la PC tras un router doméstico (NAT), el arranque se colgaba.
+        Se optó por VMs en una red local virtual, donde todos los nodos son
+        mutuamente alcanzables.
+  \item \textbf{Firewall del anfitrión bloqueaba el DHCP de las VMs}: las VMs
+        arrancaban pero no obtenían IP. El cortafuegos UFW del anfitrión
+        (política \texttt{INPUT drop}) descartaba las solicitudes DHCP
+        (UDP/67) dirigidas al \texttt{dnsmasq} de libvirt. Solución:
+        \texttt{sudo ufw allow in on virbr0}.
+  \item \textbf{cloud-init sin red en el primer arranque}: como consecuencia
+        del punto anterior, la instalación automática de paquetes falló y el
+        directorio \texttt{/home/mpi} quedó con propietario \texttt{root}. El
+        script de aprovisionamiento se corrigió para reparar permisos e
+        instalar Open MPI por SSH tras el arranque.
+  \item \textbf{SSH no interactivo entre nodos}: Open MPI lanza los procesos
+        remotos por SSH sin intervención humana; fue necesario distribuir una
+        llave compartida entre los nodos y desactivar la verificación
+        interactiva de \emph{known hosts} dentro de la red del clúster.
+\end{enumerate}
+
+\section{Conclusiones}
+
+Se implementó y ejecutó con éxito una solución paralela MPI sobre un clúster
+real de tres nodos, con distribución efectiva del trabajo (bloques de
+estaciones por proceso), comunicación explícita punto a punto y colectiva, y
+consolidación de resultados en el coordinador. La versión paralela alcanzó un
+aceleramiento de \textbf{5.23$\times$ con 6 procesos} (eficiencia 0.87) frente
+a la versión secuencial, con escalabilidad casi ideal hasta 4 procesos. El
+experimento de tamaño del problema confirmó que la eficiencia mejora al crecer
+el cómputo por proceso, validando que la estrategia de paralelización es
+adecuada para cargas de monitoreo ambiental realistas. Los problemas de
+configuración encontrados (runtimes MPI incompatibles, NAT, firewall, permisos)
+y sus soluciones quedan documentados como parte del despliegue del clúster.
+
+\end{document}

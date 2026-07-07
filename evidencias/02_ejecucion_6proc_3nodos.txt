@@ -1,0 +1,38 @@
+--- Simulación MPI: 6 procesos | 12 estaciones | 5 ciclos ---
+Procesando Ciclo 1...
+Procesando Ciclo 2...
+Procesando Ciclo 3...
+Procesando Ciclo 4...
+Procesando Ciclo 5...
+
+==================================================
+ RESULTADOS MPI (PARALELOS)
+==================================================
+Procesos            : 6
+Tiempo Total (Tp)   : 1.6452 segundos
+Mediciones Totales  : 360
+Alertas Generadas   : 83
+--------------------------------------------------
+ Distribución del trabajo por proceso (stats locales):
+   rank  0 @ nodo1                -> 60 mediciones, 12 alertas
+   rank  1 @ nodo1                -> 60 mediciones, 11 alertas
+   rank  2 @ nodo2                -> 60 mediciones, 11 alertas
+   rank  3 @ nodo2                -> 60 mediciones, 16 alertas
+   rank  4 @ nodo3                -> 60 mediciones, 17 alertas
+   rank  5 @ nodo3                -> 60 mediciones, 16 alertas
+--------------------------------------------------
+ Estadísticas globales por variable (consolidadas):
+Variable          n      Media        Mín        Máx
+Temperatura      60      23.37      11.61      37.86
+Humedad          60      65.96      31.09      93.45
+Ruido            60      77.17      43.91     109.80
+CO2              60     858.65     355.53    1455.91
+PM2.5            60      35.38       5.55      69.83
+PM10             60      60.97      10.07      99.96
+==================================================
+
+Últimas 3 alertas consolidadas en el clúster:
+ [!] EST-10 (Este) - Nivel crítico de Ruido (106.6) [ciclo 5, rank 4]
+ [!] EST-11 (Oeste) - Nivel crítico de PM2.5 (63.3) [ciclo 5, rank 5]
+ [!] EST-12 (Industrial) - Nivel crítico de Temperatura (34.6) [ciclo 5, rank 5]
+RESULT modo=mpi procesos=6 tiempo=1.645175 mediciones=360 alertas=83

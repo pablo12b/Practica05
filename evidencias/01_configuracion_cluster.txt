@@ -1,0 +1,16 @@
+== Nodos del clúster (libvirt/KVM, red 192.168.122.0/24) ==
+ 5    nodo1   running
+ 6    nodo2   running
+ 7    nodo3   running
+
+== hostfile (hosts.vms.txt) ==
+192.168.122.22 slots=2
+192.168.122.165 slots=2
+192.168.122.177 slots=2
+
+== Versiones en nodo1 ==
+nodo1
+Ubuntu 24.04.4 LTS
+mpirun (Open MPI) 4.1.6
+Python 3.12.3
+mpi4py 3.1.5
